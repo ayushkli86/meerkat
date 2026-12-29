@@ -722,6 +722,24 @@ class NetworkOrchestrator:
             None.
         """
         if self._cleaned_up:
+            if not self.nodes_by_alias:
+                return
+            _safe_print("Cleanup interrupted; killing nodes that are still running...")
+            for node in self.nodes_by_alias.values():
+                proc = node.proc
+                if proc is None or proc.poll() is not None:
+                    continue
+                try:
+                    proc.kill()
+                    proc.wait()
+                    _safe_print(
+                        f"Node '{node.alias}' (PID: {proc.pid}) killed during cleanup escalation."
+                    )
+                except Exception as e:
+                    _safe_print(
+                        f"Error: Failed to kill node '{node.alias}' (PID: {proc.pid}): {e}",
+                        file=sys.stderr,
+                    )
             return
         self._cleaned_up = True
 

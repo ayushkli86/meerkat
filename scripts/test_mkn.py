@@ -16,6 +16,7 @@ import sys
 import os
 import signal
 import time
+import tempfile
 from argparse import ArgumentParser
 
 
@@ -505,6 +506,127 @@ def test_mkn_client_timeout_exec():
     return True
 
 
+def _pid_is_running(pid):
+    """Return whether a process still exists, treating Linux zombies as stopped."""
+    if sys.platform.startswith("linux"):
+        try:
+            with open(f"/proc/{pid}/stat", "r") as status:
+                if status.read().split()[2] == "Z":
+                    return False
+        except FileNotFoundError:
+            return False
+        except OSError:
+            pass
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def test_mkn_second_sigint_kills_remaining_nodes():
+    """A second interrupt must kill a node that ignores the first SIGTERM."""
+    is_windows = sys.platform == "win32"
+    child_pid = None
+    proc = None
+    with tempfile.TemporaryDirectory(prefix="mkn-second-signal-") as tmp:
+        pid_file = os.path.join(tmp, "child.pid")
+        manifest_file = os.path.join(tmp, "manifest.json")
+        child_code = (
+            "import os, signal, sys, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "signal.signal(signal.SIGINT, signal.SIG_IGN); "
+            "open(sys.argv[1], 'w').write(str(os.getpid())); "
+            "time.sleep(600)"
+        )
+        manifest = {
+            "settings": {"terminate_timeout": 10.0},
+            "nodes": [{
+                "alias": "stubborn",
+                "type": "server",
+                "cmd": [sys.executable, "-c", child_code, pid_file],
+            }],
+        }
+        with open(manifest_file, "w") as output:
+            json.dump(manifest, output)
+
+        kwargs = (
+            {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+            if is_windows
+            else {"start_new_session": True}
+        )
+        proc = subprocess.Popen(
+            [sys.executable, MKN, manifest_file],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            **kwargs,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and not os.path.exists(pid_file):
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+
+            if not os.path.exists(pid_file):
+                print("FAIL: stubborn child did not start before the timeout.")
+                return False
+
+            with open(pid_file, "r") as source:
+                child_pid = int(source.read())
+
+            interrupt = signal.CTRL_C_EVENT if is_windows else signal.SIGINT
+            os.kill(proc.pid, interrupt)
+            time.sleep(0.2)
+            os.kill(proc.pid, interrupt)
+            output, _ = proc.communicate(timeout=15)
+            if (
+                "Cleanup interrupted; killing nodes that are still running..."
+                not in output
+            ):
+                print(
+                    "FAIL: the second interrupt did not enter cleanup escalation.\n"
+                    f"mkn output:\n{output.strip()}"
+                )
+                return False
+
+            deadline = time.monotonic() + 3
+            while _pid_is_running(child_pid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+
+            if _pid_is_running(child_pid):
+                print(
+                    f"FAIL: child PID {child_pid} survived two interrupts.\n"
+                    f"mkn output:\n{output.strip()}"
+                )
+                return False
+            return True
+        except (OSError, subprocess.TimeoutExpired) as e:
+            print(f"FAIL: second-interrupt cleanup test could not complete: {e}")
+            return False
+        finally:
+            if proc.poll() is None:
+                _kill_tree(proc, is_windows)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            if child_pid is not None and _pid_is_running(child_pid):
+                if is_windows:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(child_pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+                else:
+                    try:
+                        os.kill(child_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+
 def test_mkn_missing_service():
     """Verify importing a missing service fails with a clear error.
 
@@ -546,6 +668,7 @@ def integration_tests():
         ("mkn_namespace_split",       test_mkn_namespace_split),
         ("mkn_client_timeout_slow",   test_mkn_client_timeout_slow),
         ("mkn_client_timeout_exec",   test_mkn_client_timeout_exec),
+        ("mkn_second_sigint_cleanup", test_mkn_second_sigint_kills_remaining_nodes),
         ("mkn_missing_service",       test_mkn_missing_service),
         # --- import integration tests ---
         ("microservices_dag",         make_mkn_test(f"{IDIR}/imports/microservices/microservices.json")),
